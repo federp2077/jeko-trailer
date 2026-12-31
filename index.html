@@ -1,0 +1,217 @@
+<!doctype html>
+<!--
+  The page the app shows its trailers in. YouTube refuses its player to an
+  installed app, which has no web address: this one has. It keeps ONE player and
+  changes only its video, because on a TV loading the player costs seconds.
+
+  From the app: { to: "jeko-trailer", ask: "play", id, silent } | "sound" | "pause" | "stop"
+  To the app:   { from: "jeko-trailer", is: "ready" | "playing" | "advertising" |
+                "error", id, code }
+  A video starts muted, or the browser may refuse it, and has its sound from the first
+  picture on, or if silent when asked for it. It goes on from its start when it is over, until told otherwise.
+-->
+<html lang="it">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="referrer" content="strict-origin-when-cross-origin" />
+    <title>Trailer</title>
+    <style>
+      html,
+      body,
+      #player {
+        width: 100%;
+        height: 100%;
+        margin: 0;
+        border: 0;
+        overflow: hidden;
+        background: #000;
+      }
+    </style>
+  </head>
+  <body>
+    <div id="player"></div>
+    <script>
+      (function () {
+        // The oldest set runs Chromium 63: no newer syntax here, nothing compiles it.
+        var NAME = "jeko-trailer";
+        var LOOK_EVERY_MS = 100;
+        // Back to the start before the end: at the end YouTube shows other videos.
+        var LOOP_LOOK_MS = 500;
+        var LOOP_BEFORE_S = 1.2;
+        // YouTube may stop sending a video half way: from the start once more, then no more.
+        var STUCK_MS = 4000;
+        // A browser that wants a key pressed first pauses the video within this long.
+        var SOUND_REFUSED_MS = 1500;
+        var player = null;
+        var ready = false;
+        var wanted = "";
+        var buffered = false;
+        var told = false;
+        var look = 0;
+        var soundAt = 0;
+        // Whether the video may be heard, and whether it has a picture.
+        var audible = true;
+        var going = false;
+
+        function tell(is, code) {
+          window.parent.postMessage({ from: NAME, is: is, id: wanted, code: code }, "*");
+        }
+
+        function rest() {
+          clearInterval(look);
+          wanted = "";
+          going = false;
+        }
+
+        function turnSoundOn() {
+          soundAt = Date.now();
+          player.setVolume(100);
+          player.unMute();
+        }
+
+        function restart() {
+          player.seekTo(0, true);
+          player.playVideo();
+        }
+
+        function keepLooping() {
+          var last = -1;
+          var stuck = 0;
+          var again = false;
+          clearInterval(look);
+          look = setInterval(function () {
+            var now = player.getCurrentTime();
+            var length = player.getDuration();
+            stuck = now === last ? stuck + LOOP_LOOK_MS : 0;
+            if (!stuck && last >= 0 && now > last) again = false;
+            last = now;
+            if (length > 0 && length - now < LOOP_BEFORE_S) restart();
+            else if (stuck >= STUCK_MS) {
+              if (again) {
+                tell("error", "fermo");
+                rest();
+                return;
+              }
+              again = true;
+              stuck = 0;
+              restart();
+            }
+          }, LOOP_LOOK_MS);
+        }
+
+        // The state says "playing" a little before there is a picture, and the time may
+        // still be that of the video before: only one that goes on is a picture.
+        function waitForPicture() {
+          var before = -1;
+          clearInterval(look);
+          look = setInterval(function () {
+            if (player.getPlayerState() !== YT.PlayerState.PLAYING) {
+              before = -1;
+              return;
+            }
+            var now = player.getCurrentTime();
+            if (before < 0 || now <= before) {
+              before = now;
+              return;
+            }
+            tell("playing");
+            going = true;
+            if (audible) turnSoundOn();
+            keepLooping();
+          }, LOOK_EVERY_MS);
+        }
+
+        function play(id, silent) {
+          wanted = id;
+          audible = !silent;
+          going = false;
+          soundAt = 0;
+          buffered = false;
+          told = false;
+          if (!ready) return;
+          player.mute();
+          player.loadVideoById(id);
+          waitForPicture();
+        }
+
+        // YouTube turns them on by itself, above all on a muted video. Its module
+        // comes with each video, a little after it.
+        function dropSubtitles() {
+          if ((player.getOptions() || []).indexOf("captions") < 0) return;
+          player.setOption("captions", "track", {});
+          player.unloadModule("captions");
+        }
+
+        function onState(event) {
+          if (!wanted) return;
+          if (event.data === YT.PlayerState.PAUSED && Date.now() - soundAt < SOUND_REFUSED_MS) {
+            soundAt = 0;
+            player.mute();
+            player.playVideo();
+          } else if (event.data === YT.PlayerState.BUFFERING) buffered = true;
+          // Back to "not started" after loading: an advertisement comes first.
+          else if (event.data === YT.PlayerState.UNSTARTED && buffered && !told) {
+            told = true;
+            tell("advertising");
+          } else if (event.data === YT.PlayerState.ENDED) {
+            restart();
+          }
+        }
+
+        window.addEventListener("message", function (event) {
+          var data = event.data;
+          if (event.source !== window.parent || !data || data.to !== NAME) return;
+          if (data.ask === "play") play(String(data.id), data.silent);
+          else if (data.ask === "sound") {
+            audible = true;
+            if (going) turnSoundOn();
+          }
+          else if (data.ask === "pause") {
+            rest();
+            if (ready) player.pauseVideo();
+          } else if (data.ask === "stop") {
+            rest();
+            if (ready) player.stopVideo();
+          }
+        });
+
+        window.onYouTubeIframeAPIReady = function () {
+          player = new YT.Player("player", {
+            width: "100%",
+            height: "100%",
+            playerVars: {
+              controls: 0,
+              disablekb: 1,
+              fs: 0,
+              iv_load_policy: 3,
+              mute: 1,
+              origin: location.origin,
+              playsinline: 1,
+              rel: 0
+            },
+            events: {
+              onReady: function () {
+                ready = true;
+                tell("ready");
+                if (wanted) play(wanted, !audible);
+              },
+              onApiChange: dropSubtitles,
+              onStateChange: onState,
+              onError: function (event) {
+                tell("error", event.data);
+                rest();
+              }
+            }
+          });
+        };
+
+        var script = document.createElement("script");
+        script.src = "https://www.youtube.com/iframe_api";
+        script.onerror = function () {
+          tell("error", "rete");
+        };
+        document.head.appendChild(script);
+      })();
+    </script>
+  </body>
+</html>
